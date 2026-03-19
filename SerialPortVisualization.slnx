@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="Contracts/Contracts.csproj" Id="15c3d2ca-f33d-40ad-a2fb-7d3ca0211755" />
+  <Project Path="Entity/Entity.csproj" Id="6ce0ca23-1d38-4f87-b4ac-e14f6d3bf210" />
+  <Project Path="Model/Model.csproj" Id="991c7303-f6f8-4762-9e2e-f79f7dde166a" />
+  <Project Path="Presenter/Presenter.csproj" Id="6100ea74-76f1-4023-9a8e-7205ab884524" />
+  <Project Path="WindowsFormsApp1/Views.csproj" Id="8a78a234-2763-4aa5-9a38-9b522a5d1870" />
+</Solution>
