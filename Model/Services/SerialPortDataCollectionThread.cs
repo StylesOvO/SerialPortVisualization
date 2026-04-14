@@ -1,5 +1,6 @@
 ﻿using Model.Infrastructure;
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.IO.Ports;
 using System.Linq;
@@ -13,12 +14,24 @@ namespace Model.Services
         SerialPort _serialPort;
         readonly object _syncRoot = new object();
         Task _listeningTask;
-        CancellationTokenSource _listeningCts;
+        Task _sendMsgTask;
+        Task _retryTask;
+        Task _heartBeatTask;
+        //待发送消息队列
+        ConcurrentQueue<byte[]> _sendMsgQueue = new ConcurrentQueue<byte[]>();
+        //已发送消息，待下位机回复ACK词典
+        //byte:序号
+        ConcurrentDictionary<byte, PendingMessage> _pendingMsgDic = new ConcurrentDictionary<byte, PendingMessage>();
+        //消息序列号
+        byte _seq = 0;
+        CancellationTokenSource _cts;
         bool _disposed;
         bool _isStopping = false;
         int _receiveTimeoutMillSeconds;
         SerialPortState _currentState;
         DateTime _lastReceivedDataTime;
+        int _reconnectDelay = 1000;
+        const int MaxReconnectDelay = 30000;
 
         public SerialPortDataCollectionThread(int baudRate, int dataBits, StopBits stopBits, Parity parity, int readTimeout, string portName, int receiveTimeoutMillSeconds)
         {
@@ -31,12 +44,40 @@ namespace Model.Services
             _receiveTimeoutMillSeconds = receiveTimeoutMillSeconds;
         }
 
+        #region 事件
         public event EventHandler<CollectedDataEventArgs> DataCollected;
 
         public event EventHandler<SerialPortStateChangedEventArgs> StateChanged;
 
         public event EventHandler<SerialPortErrorEventArgs> ErrorOccurred;
 
+        void UpdateState(SerialPortState newState)
+        {
+            if (_currentState == newState)
+            {
+                return;
+            }
+            SerialPortState previousState;
+            lock (_syncRoot)
+            {
+                previousState = _currentState;
+                _currentState = newState;
+            }
+            StateChanged?.Invoke(this, new SerialPortStateChangedEventArgs(previousState, newState));
+        }
+
+        void OnDataCollected(SerialPortData data)
+        {
+            DataCollected?.Invoke(this, new CollectedDataEventArgs(data));
+        }
+
+        void OnErrorOccurred(Exception exception)
+        {
+            ErrorOccurred?.Invoke(this, new SerialPortErrorEventArgs(exception));
+        }
+        #endregion
+
+        #region 状态信息
         public string PortName
         {
             get
@@ -60,8 +101,10 @@ namespace Model.Services
                 return _currentState;
             }
         }
+        #endregion
 
-        private void SerialPortDataReceived(object sender, SerialDataReceivedEventArgs e)
+        #region 数据接收
+        void SerialPortDataReceived(object sender, SerialDataReceivedEventArgs e)
         {
             if (_disposed || !_serialPort.IsOpen)
             {
@@ -98,6 +141,8 @@ namespace Model.Services
                 _lastReceivedDataTime = now;
                 OnDataCollected(new SerialPortData(buffer, null, now));
                 UpdateState(SerialPortState.Listening);
+                //连接正常，重置重联时间
+                _reconnectDelay = 1000;
             }
             catch (Exception ex)
             {
@@ -106,6 +151,14 @@ namespace Model.Services
             }
         }
 
+        void SerialPortErrorReceived(object sender, SerialErrorReceivedEventArgs e)
+        {
+            UpdateState(SerialPortState.Error);
+            OnErrorOccurred(new InvalidOperationException("串口通信发生错误: " + e.EventType));
+        }
+        #endregion
+
+        #region 对外接口
         public void Start()
         {
             ThrowIfDisposed();
@@ -133,8 +186,17 @@ namespace Model.Services
                     }
 
                     _lastReceivedDataTime = DateTime.Now;
-                    _listeningCts = new CancellationTokenSource();
-                    _listeningTask = Task.Run(() => ThreadStateListeningFunc(_listeningCts.Token), _listeningCts.Token);
+                    _cts = new CancellationTokenSource();
+                    //线程状态监听
+                    _listeningTask = Task.Run(() => ThreadStateListeningLoop(_cts.Token), _cts.Token);
+                    //发送消息循环
+                    _sendMsgTask = Task.Run(() => SendMsgLoop(_cts.Token), _cts.Token);
+                    //重试循环
+
+                    //心跳循环
+
+                    //重连循环
+
                     _isStopping = false;
                     UpdateState(SerialPortState.Listening);
                 }
@@ -161,123 +223,43 @@ namespace Model.Services
             lock (_syncRoot)
             {
                 _isStopping = true;
-                Task listeningTask = _listeningTask;
 
-                if (_listeningCts != null && !_listeningCts.IsCancellationRequested)
+                if (_cts != null && !_cts.IsCancellationRequested)
                 {
-                    _listeningCts.Cancel();
+                    _cts.Cancel();
                 }
 
-                if (_serialPort.IsOpen)
-                {
-                    _serialPort.Close();
-                }
-
-                if (listeningTask != null && !listeningTask.IsCompleted)
-                {
-                    try
-                    {
-                        listeningTask.Wait(100);
-                    }
-                    catch (AggregateException ex)
-                    {
-                        AggregateException flattenedException = ex.Flatten();
-                        bool onlyCancellation = flattenedException.InnerExceptions.All(inner => inner is TaskCanceledException || inner is OperationCanceledException);
-                        if (!onlyCancellation)
-                        {
-                            OnErrorOccurred(flattenedException);
-                        }
-                    }
-                }
-
-                _listeningTask = null;
-                _listeningCts?.Dispose();
-                _listeningCts = null;
+                CloseSerialPortSafe();
+                WaitTasksFinished();
+                _cts?.Dispose();
+                _cts = null;
             }
 
             UpdateState(SerialPortState.Stopped);
         }
+        #endregion
 
-        void ThreadStateListeningFunc(CancellationToken cancellationToken)
+        #region 工具函数
+        bool ComportExists(string portName)
         {
-            int lastCheck = Environment.TickCount;
-            while (!cancellationToken.IsCancellationRequested)
+            string[] ports = SerialPort.GetPortNames();
+            for (int i = 0; i < ports.Length; i++)
             {
-                try
+                if (portName.ToUpper() == ports[i].ToUpper())
                 {
-                    //如果串口不存在了，说明设备被拔掉了，更新状态为Disconnected，并关闭串口
-                    if (!ComportExists(_serialPort.PortName))
-                    {
-                        UpdateState(SerialPortState.Disconnected);
-
-                        if (_serialPort.IsOpen)
-                        {
-                            _serialPort.Close();
-                        }
-                        Stop();
-                    }
-
-                    //串口未打开，且未处于正在关闭状态，则说明可能设备出现了异常，更新状态为Disconnected
-                    if (!_isStopping && !_serialPort.IsOpen)
-                    {
-                        //5s内重连，超时则退出
-                        if(Environment.TickCount - lastCheck <= 5000)
-                        {
-                            try
-                            {
-                                if (ReconnectSerialPort())
-                                {
-                                    UpdateState(SerialPortState.Listening);
-                                }
-                                else
-                                {
-                                    lastCheck = Environment.TickCount;
-                                    continue;
-                                }
-                            }
-                            catch
-                            {
-                                //重连失败，继续等待
-                            }
-                        }
-                        else
-                        {
-                            UpdateState(SerialPortState.Disconnected);
-                            Stop();
-                        }
-                    }
-
-                    //如果超过10秒没有接收到数据，说明可能设备出现了异常，更新状态为Timeout
-
-                    if (_serialPort.IsOpen && DateTime.Now - _lastReceivedDataTime > TimeSpan.FromMilliseconds(_receiveTimeoutMillSeconds))
-                    {
-                        UpdateState(SerialPortState.Timeout);
-                        cancellationToken.WaitHandle.WaitOne(300);
-                        continue;
-                    }
-
-                    if (_serialPort.IsOpen && _currentState != SerialPortState.Receiving)
-                    {
-                        UpdateState(SerialPortState.Listening);
-                    }
+                    return true;
                 }
-                catch (Exception ex)
-                {
-                    UpdateState(SerialPortState.Error);
-                    OnErrorOccurred(ex);
-                }
-
-                cancellationToken.WaitHandle.WaitOne(300);
             }
+            return false;
         }
         bool ReconnectSerialPort()
         {
-            if(ComportExists(_serialPort.PortName))
+            if (ComportExists(_serialPort.PortName))
             {
                 try
                 {
+                    CloseSerialPortSafe();
                     _serialPort.Open();
-                    UpdateState(SerialPortState.Listening);
                     return true;
                 }
                 catch
@@ -289,49 +271,152 @@ namespace Model.Services
             return false;
 
         }
-
-        bool ComportExists(string portName)
+        void CloseSerialPortSafe()
         {
-            string[] ports = SerialPort.GetPortNames();
-            for (int i = 0; i < ports.Length; i++)
+            try
             {
-                if(portName.ToUpper() == ports[i].ToUpper())
+                if (_serialPort.IsOpen)
+                    _serialPort.Close();
+            }
+            catch
+            {
+
+            }
+        }
+
+        void WaitTasksFinished()
+        {
+            try
+            {
+                Task[] tasks = new Task[] { _listeningTask, _sendMsgTask }.Where(t => t != null).ToArray();
+                if (tasks.Length == 0) return;
+
+                // 等待最多 500ms，让任务优雅退出
+                Task.WaitAll(tasks, 500);
+            }
+            catch (AggregateException ex)
+            {
+                // 忽略取消异常（正常现象）
+                var ignored = ex.Flatten().InnerExceptions
+                    .All(e => e is TaskCanceledException || e is OperationCanceledException);
+            }
+            catch
+            {
+                // 忽略其他超时错误
+            }
+        }
+        #region Protocol
+        byte[] BuildPacket(Cmd cmd, byte[] data)
+        {
+            return new byte[data.Length + 1];
+        }
+        #endregion
+
+        #endregion
+
+        async Task ThreadStateListeningLoop(CancellationToken cancellationToken)
+        {
+            int lastCheck = Environment.TickCount;
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                try
                 {
-                    return true;
+                    //如果串口不存在了，说明设备被拔掉了，更新状态为Disconnected，并尝试等待接口重连
+                    if (!ComportExists(_serialPort.PortName))
+                    {
+                        UpdateState(SerialPortState.Disconnected);
+                        CloseSerialPortSafe();
+                        //不停止循环，等待下一次重连
+                        await Task.Delay(_reconnectDelay, cancellationToken);
+                        continue;
+                    }
+
+                    //串口未打开，且未处于正在关闭状态，则说明可能设备出现了异常，更新状态为Disconnected
+                    int retryCnt = 0;
+                    if (!_isStopping && !_serialPort.IsOpen)
+                    {
+                        if (ReconnectSerialPort())
+                        {
+                            _lastReceivedDataTime = DateTime.Now;
+                            _reconnectDelay = 1000;
+                            retryCnt = 1;
+                            UpdateState(SerialPortState.Listening);
+                        }
+                        else
+                        {
+                            UpdateState(SerialPortState.Disconnected);
+                            retryCnt++;
+                        }
+                        await Task.Delay(Math.Min(_reconnectDelay * retryCnt, MaxReconnectDelay), cancellationToken);
+                        continue;
+                    }
+
+                    //如果超过10秒没有接收到数据，说明可能设备出现了异常，更新状态为Timeout
+
+                    if (_serialPort.IsOpen && DateTime.Now - _lastReceivedDataTime > TimeSpan.FromMilliseconds(_receiveTimeoutMillSeconds))
+                    {
+                        UpdateState(SerialPortState.Timeout);
+                        continue;
+                    }
+
+                    if (_serialPort.IsOpen && _currentState != SerialPortState.Receiving)
+                    {
+                        UpdateState(SerialPortState.Listening);
+                    }
+                    cancellationToken.WaitHandle.WaitOne(300);
                 }
+                catch (Exception ex)
+                {
+                    UpdateState(SerialPortState.Error);
+                    OnErrorOccurred(ex);
+                }
+                
+                cancellationToken.WaitHandle.WaitOne(300);//等价于 Task.Delay(300, cancellationToken);
             }
-            return false;
         }
 
-        void SerialPortErrorReceived(object sender, SerialErrorReceivedEventArgs e)
+        void Send(Cmd cmd, byte[] dataArr)
         {
-            UpdateState(SerialPortState.Error);
-            OnErrorOccurred(new InvalidOperationException("串口通信发生错误: " + e.EventType));
-        }
-
-        void UpdateState(SerialPortState newState)
-        {
-            if (_currentState == newState)
+            //将消息添加到消息队列
+            byte[] packet = BuildPacket(cmd, dataArr);
+            if ( _sendMsgQueue != null)
             {
-                return;
+                _sendMsgQueue.Enqueue(packet);
             }
-            SerialPortState previousState;
-            lock (_syncRoot)
+            //将消息添加到已发送消息词典，等待下位机返回ACK报文
+            if(_pendingMsgDic != null)
             {
-                previousState = _currentState;
-                _currentState = newState;
+                _seq++;
+                PendingMessage pMsg = new PendingMessage()
+                {
+                    Seq = _seq,
+                    RetryCount = 0,
+                    Time = DateTime.Now,
+                    Data = packet
+                };
+                _pendingMsgDic.AddOrUpdate(_seq, (key) => pMsg, (key, pmsg) => pMsg);
             }
-            StateChanged?.Invoke(this, new SerialPortStateChangedEventArgs(previousState, newState));
         }
-
-        void OnDataCollected(SerialPortData data)
+        async Task SendMsgLoop(CancellationToken ct)
         {
-            DataCollected?.Invoke(this, new CollectedDataEventArgs(data));
-        }
+            while (!ct.IsCancellationRequested)
+            {
+                if(_sendMsgQueue.TryDequeue(out byte[] data))
+                {
+                    try
+                    {
+                        if(_serialPort != null && _serialPort.IsOpen)
+                        {
+                            _serialPort.Write(data, 0, data.Length);
+                        }
+                    }
+                    catch
+                    {
 
-        void OnErrorOccurred(Exception exception)
-        {
-            ErrorOccurred?.Invoke(this, new SerialPortErrorEventArgs(exception));
+                    }
+                }
+                await Task.Delay(300);
+            }
         }
 
         void ThrowIfDisposed()

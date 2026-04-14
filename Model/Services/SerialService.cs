@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using System.Collections.Concurrent;
 using System.IO.Ports;
 using System.Threading;
+using Model.Infrastructure;
 
 namespace Model.Services
 {
@@ -19,50 +20,12 @@ namespace Model.Services
     // - Reconnect (Exponential Backoff)
     // - Logging
     // - Thread-safe Send Queue
-
-
-    #region Config
-    public class SerialConfig
-    {
-        public string PortName { get; set; }
-        public int BaudRate { get; set; } = 9600;
-        public Parity Parity { get; set; } = Parity.None;
-        public int DataBits { get; set; } = 8;
-        public StopBits StopBits { get; set; } = StopBits.One;
-        public Handshake Handshake { get; set; } = Handshake.None;
-    }
-    #endregion
-
-    #region Enums
-    public enum Cmd : byte
-    {
-        Heartbeat = 0x01,
-        Ack = 0x80,
-        Nack = 0x81
-    }
-
-    public enum NackCode : byte
-    {
-        CrcError = 0x01,
-        Unsupported = 0x02,
-        Busy = 0x03
-    }
-    #endregion
-
-    #region Pending
-    public class PendingMessage
-    {
-        public byte Seq;
-        public byte[] Data;
-        public DateTime Time;
-        public int RetryCount;
-    }
-    #endregion
-
     public class SerialService
     {
         private SerialPort _port;
+        //发送队列
         private readonly ConcurrentQueue<byte[]> _sendQueue = new ConcurrentQueue<byte[]>();
+        //待确认字典。消息我发送了，等下位机回复ACK
         private readonly ConcurrentDictionary<byte, PendingMessage> _pending = new ConcurrentDictionary<byte, PendingMessage>();
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
 
