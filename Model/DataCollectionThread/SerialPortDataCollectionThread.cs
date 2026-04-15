@@ -7,7 +7,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace Model.Services
+namespace Model.DataCollectionThread
 {
     public class SerialPortDataCollectionThread : IDisposable
     {
@@ -32,6 +32,8 @@ namespace Model.Services
         DateTime _lastReceivedDataTime;
         int _reconnectDelay = 1000;
         const int MaxReconnectDelay = 30000;
+        const int MaxRetryCount = 3;
+        const int MaxRetryDelay = 5000;
 
         public SerialPortDataCollectionThread(int baudRate, int dataBits, StopBits stopBits, Parity parity, int readTimeout, string portName, int receiveTimeoutMillSeconds)
         {
@@ -68,6 +70,7 @@ namespace Model.Services
 
         void OnDataCollected(SerialPortData data)
         {
+            //直接发送数据，未进行协议解析处理，应考虑是否先进行协议解析，或者在订阅者中进行解析
             DataCollected?.Invoke(this, new CollectedDataEventArgs(data));
         }
 
@@ -192,11 +195,9 @@ namespace Model.Services
                     //发送消息循环
                     _sendMsgTask = Task.Run(() => SendMsgLoop(_cts.Token), _cts.Token);
                     //重试循环
-
+                    _retryTask = Task.Run(() => RetryLoop(_cts.Token), _cts.Token);
                     //心跳循环
-
-                    //重连循环
-
+                    _heartBeatTask = Task.Run(() => HeartBeatLoop(_cts.Token), _cts.Token);
                     _isStopping = false;
                     UpdateState(SerialPortState.Listening);
                 }
@@ -236,6 +237,29 @@ namespace Model.Services
             }
 
             UpdateState(SerialPortState.Stopped);
+        }
+
+        public void Send(Cmd cmd, byte[] dataArr)
+        {
+            //将消息添加到消息队列
+            byte[] packet = BuildPacket(cmd, dataArr);
+            if (_sendMsgQueue != null)
+            {
+                _sendMsgQueue.Enqueue(packet);
+            }
+            //将消息添加到已发送消息词典，等待下位机返回ACK报文
+            if (_pendingMsgDic != null)
+            {
+                _seq++;
+                PendingMessage pMsg = new PendingMessage()
+                {
+                    Seq = _seq,
+                    RetryCount = 0,
+                    Time = DateTime.Now,
+                    Data = packet
+                };
+                _pendingMsgDic.AddOrUpdate(_seq, (key) => pMsg, (key, pmsg) => pMsg);
+            }
         }
         #endregion
 
@@ -288,7 +312,7 @@ namespace Model.Services
         {
             try
             {
-                Task[] tasks = new Task[] { _listeningTask, _sendMsgTask }.Where(t => t != null).ToArray();
+                Task[] tasks = new Task[] { _listeningTask, _sendMsgTask, _heartBeatTask, _retryTask }.Where(t => t != null).ToArray();
                 if (tasks.Length == 0) return;
 
                 // 等待最多 500ms，让任务优雅退出
@@ -314,10 +338,16 @@ namespace Model.Services
 
         #endregion
 
-        async Task ThreadStateListeningLoop(CancellationToken cancellationToken)
+        #region 工作循环
+        /// <summary>
+        /// 线程状态循环
+        /// </summary>
+        /// <param name="ct"></param>
+        /// <returns></returns>
+        async Task ThreadStateListeningLoop(CancellationToken ct)
         {
             int lastCheck = Environment.TickCount;
-            while (!cancellationToken.IsCancellationRequested)
+            while (!ct.IsCancellationRequested)
             {
                 try
                 {
@@ -327,7 +357,7 @@ namespace Model.Services
                         UpdateState(SerialPortState.Disconnected);
                         CloseSerialPortSafe();
                         //不停止循环，等待下一次重连
-                        await Task.Delay(_reconnectDelay, cancellationToken);
+                        await Task.Delay(_reconnectDelay, ct);
                         continue;
                     }
 
@@ -347,7 +377,7 @@ namespace Model.Services
                             UpdateState(SerialPortState.Disconnected);
                             retryCnt++;
                         }
-                        await Task.Delay(Math.Min(_reconnectDelay * retryCnt, MaxReconnectDelay), cancellationToken);
+                        await Task.Delay(Math.Min(_reconnectDelay * retryCnt, MaxReconnectDelay), ct);
                         continue;
                     }
 
@@ -363,7 +393,7 @@ namespace Model.Services
                     {
                         UpdateState(SerialPortState.Listening);
                     }
-                    cancellationToken.WaitHandle.WaitOne(300);
+                    ct.WaitHandle.WaitOne(300);
                 }
                 catch (Exception ex)
                 {
@@ -371,32 +401,14 @@ namespace Model.Services
                     OnErrorOccurred(ex);
                 }
                 
-                cancellationToken.WaitHandle.WaitOne(300);//等价于 Task.Delay(300, cancellationToken);
+                ct.WaitHandle.WaitOne(300);//等价于 Task.Delay(300, cancellationToken);
             }
         }
-
-        void Send(Cmd cmd, byte[] dataArr)
-        {
-            //将消息添加到消息队列
-            byte[] packet = BuildPacket(cmd, dataArr);
-            if ( _sendMsgQueue != null)
-            {
-                _sendMsgQueue.Enqueue(packet);
-            }
-            //将消息添加到已发送消息词典，等待下位机返回ACK报文
-            if(_pendingMsgDic != null)
-            {
-                _seq++;
-                PendingMessage pMsg = new PendingMessage()
-                {
-                    Seq = _seq,
-                    RetryCount = 0,
-                    Time = DateTime.Now,
-                    Data = packet
-                };
-                _pendingMsgDic.AddOrUpdate(_seq, (key) => pMsg, (key, pmsg) => pMsg);
-            }
-        }
+        /// <summary>
+        /// 发送消息循环
+        /// </summary>
+        /// <param name="ct"></param>
+        /// <returns></returns>
         async Task SendMsgLoop(CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
@@ -418,7 +430,44 @@ namespace Model.Services
                 await Task.Delay(300);
             }
         }
-
+        /// <summary>
+        /// 心跳循环
+        /// </summary>
+        /// <param name="ct"></param>
+        /// <returns></returns>
+        async Task HeartBeatLoop(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                Send(Cmd.Heartbeat, new byte[5]);
+                await Task.Delay(5000);
+            }
+        }
+        /// <summary>
+        /// 重试循环
+        /// </summary>
+        /// <param name="ct"></param>
+        /// <returns></returns>
+        async Task RetryLoop(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                foreach(var item in _pendingMsgDic)
+                {
+                    if(DateTime.Now.Subtract(item.Value.Time).TotalMilliseconds > MaxRetryDelay)
+                    {
+                        if(item.Value.RetryCount > MaxRetryCount)
+                        {
+                            _pendingMsgDic.TryRemove(item.Key, out _);
+                            continue;
+                        }
+                        _sendMsgQueue.Enqueue(item.Value.Data);
+                    }
+                }
+                await Task.Delay(500);
+            }
+        }
+        #endregion
         void ThrowIfDisposed()
         {
             if (_disposed)

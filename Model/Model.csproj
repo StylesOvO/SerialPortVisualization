@@ -41,9 +41,12 @@
     <Reference Include="System.Xml" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="Infrastructure\Enums.cs" />
+    <Compile Include="Infrastructure\PendingMessage.cs" />
+    <Compile Include="Infrastructure\SerialConfig.cs" />
     <Compile Include="Infrastructure\SerialPortData.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
-    <Compile Include="Services\SerialPortDataCollectionThread.cs" />
+    <Compile Include="DataCollectionThread\SerialPortDataCollectionThread.cs" />
     <Compile Include="Services\SerialService.cs" />
   </ItemGroup>
   <ItemGroup />
